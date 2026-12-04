@@ -1,3 +1,4 @@
+
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
 
 const corsHeaders = {
@@ -11,6 +12,11 @@ const corsHeaders = {
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const openAiKey = Deno.env.get('OPENAI_API_KEY');
+const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+const aiProvider = (Deno.env.get('AI_PROVIDER') || 'gemini').toLowerCase();
+const geminiModel = Deno.env.get('GEMINI_MODEL') || 'gemini-2.5-flash';
+const geminiEmbeddingModel = Deno.env.get('GEMINI_EMBEDDING_MODEL') || 'gemini-embedding-001';
+const EMBEDDING_DIMENSIONS = 1536;
 const visitorSigningSecret = Deno.env.get('VISITOR_SIGNING_SECRET');
 
 const supabase = createClient(supabaseUrl, serviceKey, {
@@ -126,37 +132,68 @@ async function createVisitorSession(): Promise<Response> {
   return json({ visitor_id: visitorId, visitor_token: visitorToken, expires_at: expiresAt });
 }
 
+function normalizeVector(values: unknown): number[] {
+  if (!Array.isArray(values) || values.length !== EMBEDDING_DIMENSIONS ||
+      values.some((n: unknown) => typeof n !== 'number' || !Number.isFinite(n))) {
+    throw new Error('Gemini returned an invalid embedding vector');
+  }
+  const vector = values as number[];
+  const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+  if (!Number.isFinite(norm) || norm === 0) throw new Error('Embedding vector cannot be normalized');
+  return vector.map((value) => value / norm);
+}
+
 async function createQueryEmbedding(query: string): Promise<number[] | null> {
-  if (!openAiKey) return null;
-
-  const response = await fetch('https://api.openai.com/v1/embeddings', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${openAiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: 'text-embedding-3-small',
-      dimensions: 1536,
-      input: query,
-    }),
-  });
-
-  if (!response.ok) {
-    const detail = await response.text();
-    console.error('Query embedding failed:', response.status, detail.slice(0, 400));
-    // Lexical search remains available when semantic embedding temporarily fails.
-    return null;
+  if (aiProvider === 'gemini') {
+    if (!geminiApiKey) throw new Error('GEMINI_API_KEY غير مضبوط في أسرار Supabase.');
+    const model = geminiEmbeddingModel.startsWith('models/')
+      ? geminiEmbeddingModel.slice(7)
+      : geminiEmbeddingModel;
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:embedContent?key=${encodeURIComponent(geminiApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: { parts: [{ text: query }] },
+          taskType: 'RETRIEVAL_QUERY',
+          outputDimensionality: EMBEDDING_DIMENSIONS,
+        }),
+      },
+    );
+    if (!response.ok) {
+      const detail = await response.text();
+      console.error('Gemini query embedding failed:', response.status, detail.slice(0, 500));
+      return null;
+    }
+    const payload = await response.json();
+    return normalizeVector(payload?.embedding?.values);
   }
 
-  const payload = await response.json();
-  const vector = payload?.data?.[0]?.embedding;
-  if (!Array.isArray(vector) || vector.length !== 1536 ||
-      vector.some((n: unknown) => typeof n !== 'number' || !Number.isFinite(n))) {
-    console.error('Query embedding returned an invalid vector');
-    return null;
+  if (aiProvider === 'openai') {
+    if (!openAiKey) throw new Error('OPENAI_API_KEY is not configured while AI_PROVIDER=openai');
+    const response = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${openAiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'text-embedding-3-small',
+        dimensions: EMBEDDING_DIMENSIONS,
+        input: query,
+      }),
+    });
+    if (!response.ok) {
+      const detail = await response.text();
+      console.error('OpenAI query embedding failed:', response.status, detail.slice(0, 400));
+      return null;
+    }
+    const payload = await response.json();
+    const vector = payload?.data?.[0]?.embedding;
+    if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIMENSIONS ||
+        vector.some((n: unknown) => typeof n !== 'number' || !Number.isFinite(n))) return null;
+    return vector as number[];
   }
-  return vector as number[];
+
+  throw new Error(`AI_PROVIDER غير مدعوم: ${aiProvider}. استخدم gemini أو openai.`);
 }
 
 async function callOpenAI(
@@ -193,6 +230,45 @@ async function callOpenAI(
 
   const tokens = Number(payload?.usage?.total_tokens ?? 0);
   return { reply: reply.trim(), tokens: Number.isFinite(tokens) ? tokens : 0 };
+}
+
+async function callGemini(
+  systemPrompt: string,
+  messages: { role: 'user' | 'assistant'; content: string }[],
+): Promise<{ reply: string; tokens: number }> {
+  if (!geminiApiKey) throw new Error('GEMINI_API_KEY غير مضبوط في أسرار Supabase.');
+  const model = geminiModel.startsWith('models/') ? geminiModel.slice(7) : geminiModel;
+  const contents = messages.map((message) => ({
+    role: message.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: message.content }],
+  }));
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
+      }),
+    },
+  );
+  if (!response.ok) {
+    const detail = await response.text();
+    console.error('Gemini chat completion failed:', response.status, detail.slice(0, 600));
+    throw new Error('تعذر توليد الإجابة عبر Gemini. تحقق من المفتاح والحصة ثم أعد المحاولة.');
+  }
+  const payload = await response.json();
+  const reply = payload?.candidates?.[0]?.content?.parts
+    ?.map((part: { text?: string }) => typeof part.text === 'string' ? part.text : '')
+    .join('').trim();
+  if (typeof reply !== 'string' || !reply) {
+    console.error('Gemini returned no text candidate:', JSON.stringify(payload?.promptFeedback ?? {}));
+    throw new Error('لم يرجع Gemini إجابة نصية صالحة');
+  }
+  const tokens = Number(payload?.usageMetadata?.totalTokenCount ?? 0);
+  return { reply, tokens: Number.isFinite(tokens) ? tokens : 0 };
 }
 
 function buildSystemPrompt(
@@ -266,6 +342,15 @@ Deno.serve(async (req: Request) => {
 
     if (assistantError || !assistant) return json({ error: 'المساعد غير موجود' }, 404);
     if (!assistant.is_active) return json({ error: 'هذا المساعد غير مفعّل حاليًا' }, 403);
+    if (aiProvider === 'gemini' && !geminiApiKey) {
+      return json({ error: 'مزود Gemini غير مهيأ. أضف GEMINI_API_KEY إلى أسرار Supabase.' }, 503);
+    }
+    if (aiProvider === 'openai' && !openAiKey) {
+      return json({ error: 'مزود OpenAI غير مهيأ. أضف OPENAI_API_KEY أو اختر Gemini.' }, 503);
+    }
+    if (aiProvider !== 'gemini' && aiProvider !== 'openai') {
+      return json({ error: 'قيمة AI_PROVIDER غير مدعومة. استخدم gemini أو openai.' }, 500);
+    }
 
     let convId: string;
 
@@ -330,6 +415,7 @@ Deno.serve(async (req: Request) => {
       'match_knowledge_hybrid',
       {
         p_assistant_id: assistantId,
+        p_user_id: assistant.user_id,
         p_query_text: message,
         p_query_embedding: queryEmbedding ? `[${queryEmbedding.join(',')}]` : null,
         p_match_count: 8,
@@ -368,26 +454,16 @@ Deno.serve(async (req: Request) => {
     let reply: string;
     let tokensUsed = 0;
 
-    if (openAiKey) {
-      const history = [...(historyRows ?? [])].reverse().map((row) => ({
-        role: row.role as 'user' | 'assistant',
-        content: String(row.content),
-      }));
-      const result = await callOpenAI(
-        buildSystemPrompt(assistant, matches),
-        [...history, { role: 'user', content: message }],
-      );
-      reply = result.reply;
-      tokensUsed = result.tokens;
-    } else if (matches.length) {
-      reply = matches.slice(0, 3)
-        .map((match) => `${match.title}\n${String(match.content).slice(0, 1200)}`)
-        .join('\n\n');
-    } else {
-      reply = assistant.language === 'ar'
-        ? 'عذرًا، لا أملك معلومات كافية في قاعدة معرفة هذا المساعد للإجابة عن سؤالك.'
-        : 'Sorry, I do not have enough information in this assistant’s knowledge base to answer that.';
-    }
+    const history = [...(historyRows ?? [])].reverse().map((row) => ({
+      role: row.role as 'user' | 'assistant',
+      content: String(row.content),
+    }));
+    const messages = [...history, { role: 'user' as const, content: message }];
+    const result = aiProvider === 'gemini'
+      ? await callGemini(buildSystemPrompt(assistant, matches), messages)
+      : await callOpenAI(buildSystemPrompt(assistant, matches), messages);
+    reply = result.reply;
+    tokensUsed = result.tokens;
 
     const { error: assistantMessageError } = await supabase
       .from('messages')
