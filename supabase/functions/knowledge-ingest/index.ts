@@ -1,3 +1,4 @@
+
 import { createClient } from 'npm:@supabase/supabase-js@2.57.4';
 
 const corsHeaders = {
@@ -131,14 +132,16 @@ Deno.serve(async (req: Request) => {
         return json({ error: 'معرّفات غير صحيحة' }, 400);
       }
 
-      const { data: deleted, error } = await service
-        .from('knowledge_sources')
-        .delete()
-        .eq('id', sourceId)
-        .eq('assistant_id', assistantId)
-        .eq('user_id', userId)
-        .select('id')
-        .maybeSingle();
+      const { data: assistant, error: assistantError } = await service
+        .from('assistants').select('id').eq('id', assistantId).eq('user_id', userId).maybeSingle();
+      if (assistantError || !assistant) return json({ error: 'المساعد غير موجود أو لا تملك صلاحية إدارته' }, 403);
+      const { data: existing, error: lookupError } = await service
+        .from('knowledge_sources').select('id').eq('id', sourceId).eq('user_id', userId)
+        .or(`assistant_id.eq.${assistantId},assistant_id.is.null`).maybeSingle();
+      if (lookupError) return json({ error: 'تعذر التحقق من مصدر المعرفة' }, 500);
+      if (!existing) return json({ error: 'المصدر غير موجود أو لا تملك صلاحية حذفه' }, 404);
+      const { data: deleted, error } = await service.from('knowledge_sources').delete()
+        .eq('id', sourceId).eq('user_id', userId).select('id').maybeSingle();
 
       if (error) {
         console.error('Knowledge deletion failed:', error.message);
@@ -156,6 +159,8 @@ Deno.serve(async (req: Request) => {
     const content = typeof body?.content === 'string' ? body.content.trim() : '';
     const sourceType = body?.sourceType === 'qa' ? 'qa' : 'text';
     const question = typeof body?.question === 'string' ? body.question.trim() : null;
+    const isShared = body?.isShared === true;
+    if (body?.isShared !== undefined && typeof body.isShared !== 'boolean') return json({ error: 'قيمة المشاركة غير صحيحة' }, 400);
 
     if (!isUuid(assistantId) || (sourceId !== null && !isUuid(sourceId))) {
       return json({ error: 'معرّف المساعد أو المصدر غير صحيح' }, 400);
@@ -182,11 +187,8 @@ Deno.serve(async (req: Request) => {
     if (sourceId) {
       const { data: existing, error: existingError } = await service
         .from('knowledge_sources')
-        .select('id')
-        .eq('id', sourceId)
-        .eq('assistant_id', assistantId)
-        .eq('user_id', userId)
-        .maybeSingle();
+        .select('id').eq('id', sourceId).eq('user_id', userId)
+        .or(`assistant_id.eq.${assistantId},assistant_id.is.null`).maybeSingle();
 
       if (existingError || !existing) {
         return json({ error: 'مصدر المعرفة غير موجود أو لا تملك صلاحية تعديله' }, 403);
@@ -217,6 +219,7 @@ Deno.serve(async (req: Request) => {
         p_source_type: sourceType,
         p_question: question,
         p_chunks: chunkPayload,
+        p_is_shared: isShared,
       },
     );
 
@@ -228,10 +231,9 @@ Deno.serve(async (req: Request) => {
     const { data: savedSource, error: readError } = await service
       .from('knowledge_sources')
       .select('*')
-      .eq('id', savedId)
-      .eq('assistant_id', assistantId)
-      .eq('user_id', userId)
-      .single();
+      .eq('id', savedId).eq('user_id', userId).single();
+    const expectedAssistantId = isShared ? null : assistantId;
+    if (!readError && savedSource?.assistant_id !== expectedAssistantId) return json({ error: 'تعذر تأكيد نطاق مشاركة مصدر المعرفة' }, 500);
 
     if (readError || !savedSource) {
       console.error('Saved source read-back failed:', readError?.message);
