@@ -12,6 +12,9 @@ const corsHeaders = {
 const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
 const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!;
 const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+const aiProvider = (Deno.env.get('AI_PROVIDER') ?? 'gemini').toLowerCase();
+const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+const geminiEmbeddingModel = Deno.env.get('GEMINI_EMBEDDING_MODEL') ?? 'gemini-embedding-001';
 const openAiKey = Deno.env.get('OPENAI_API_KEY');
 
 const service = createClient(supabaseUrl, serviceRoleKey, {
@@ -53,7 +56,68 @@ function splitIntoChunks(input: string, maxChars = 1200, overlap = 160): string[
   return chunks;
 }
 
-async function createEmbeddings(chunks: string[]): Promise<number[][]> {
+function normalizeEmbedding(values: unknown): number[] {
+  if (!Array.isArray(values) || values.length !== 1536 ||
+      values.some((n: unknown) => typeof n !== 'number' || !Number.isFinite(n))) {
+    throw new Error('Embedding vector has an invalid shape');
+  }
+
+  const vector = values as number[];
+  const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+  if (!Number.isFinite(norm) || norm === 0) {
+    throw new Error('Embedding vector cannot be normalized');
+  }
+  return vector.map((value) => value / norm);
+}
+
+async function createGeminiEmbeddings(chunks: string[]): Promise<number[][]> {
+  if (!geminiApiKey) throw new Error('GEMINI_API_KEY is not configured');
+
+  const all: number[][] = [];
+  const batchSize = 64;
+  const modelPath = geminiEmbeddingModel.startsWith('models/')
+    ? geminiEmbeddingModel
+    : `models/${geminiEmbeddingModel}`;
+
+  for (let offset = 0; offset < chunks.length; offset += batchSize) {
+    const batch = chunks.slice(offset, offset + batchSize);
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/${modelPath}:batchEmbedContents?key=${encodeURIComponent(geminiApiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requests: batch.map((chunk) => ({
+            model: modelPath,
+            content: { parts: [{ text: chunk }] },
+            taskType: 'RETRIEVAL_DOCUMENT',
+            outputDimensionality: 1536,
+          })),
+        }),
+      },
+    );
+
+    if (!response.ok) {
+      const detail = await response.text();
+      console.error('Gemini embedding provider error:', response.status, detail.slice(0, 500));
+      throw new Error('تعذر إنشاء تضمينات Gemini. تحقق من إعداد GEMINI_API_KEY ثم أعد المحاولة.');
+    }
+
+    const payload = await response.json();
+    const rows = Array.isArray(payload.embeddings) ? payload.embeddings : [];
+    if (rows.length !== batch.length) {
+      throw new Error('Gemini returned an unexpected number of embedding vectors');
+    }
+
+    for (const row of rows) {
+      all.push(normalizeEmbedding(row?.values));
+    }
+  }
+
+  return all;
+}
+
+async function createOpenAiEmbeddings(chunks: string[]): Promise<number[][]> {
   if (!openAiKey) throw new Error('OPENAI_API_KEY is not configured');
 
   const all: number[][] = [];
@@ -76,28 +140,29 @@ async function createEmbeddings(chunks: string[]): Promise<number[][]> {
 
     if (!response.ok) {
       const detail = await response.text();
-      console.error('Embedding provider error:', response.status, detail.slice(0, 500));
+      console.error('OpenAI embedding provider error:', response.status, detail.slice(0, 500));
       throw new Error('تعذر إنشاء التضمينات. تحقق من إعداد مفتاح OpenAI ثم أعد المحاولة.');
     }
 
     const payload = await response.json();
     const rows = Array.isArray(payload.data) ? payload.data : [];
     if (rows.length !== batch.length) {
-      throw new Error('Embedding provider returned an unexpected number of vectors');
+      throw new Error('OpenAI returned an unexpected number of embedding vectors');
     }
 
     const ordered = [...rows].sort((a, b) => Number(a.index) - Number(b.index));
     for (const row of ordered) {
-      const vector = row.embedding;
-      if (!Array.isArray(vector) || vector.length !== 1536 ||
-          vector.some((n: unknown) => typeof n !== 'number' || !Number.isFinite(n))) {
-        throw new Error('Embedding vector has an invalid shape');
-      }
-      all.push(vector as number[]);
+      all.push(normalizeEmbedding(row.embedding));
     }
   }
 
   return all;
+}
+
+async function createEmbeddings(chunks: string[]): Promise<number[][]> {
+  if (aiProvider === 'gemini') return createGeminiEmbeddings(chunks);
+  if (aiProvider === 'openai') return createOpenAiEmbeddings(chunks);
+  throw new Error('AI_PROVIDER must be either gemini or openai');
 }
 
 function isUuid(value: unknown): value is string {
@@ -244,7 +309,7 @@ Deno.serve(async (req: Request) => {
       success: true,
       source: savedSource,
       chunk_count: chunks.length,
-      embedding_model: 'text-embedding-3-small',
+      embedding_model: aiProvider === 'gemini' ? geminiEmbeddingModel : 'text-embedding-3-small',
       dimensions: 1536,
     });
   } catch (error) {
