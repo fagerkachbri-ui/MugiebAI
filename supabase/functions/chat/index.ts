@@ -34,7 +34,7 @@ interface ChatRequest {
   message?: string;
   visitor_id?: string;
   visitor_token?: string;
-  conversation_id?: string;
+  conversation_id?: string | null;
   visitor_name?: string;
 }
 
@@ -357,10 +357,12 @@ Deno.serve(async (req: Request) => {
       ? body.visitor_name.trim().slice(0, 100)
       : null;
 
+    // Accept a missing or null conversation_id for a new conversation.
+    // If a value is supplied, it must be a valid UUID.
     if (!isUuid(assistantId) || !message || message.length > MAX_MESSAGE_LENGTH ||
         typeof visitorId !== 'string' || visitorId.length < 1 || visitorId.length > 128 ||
         typeof visitorToken !== 'string' || visitorToken.length > 512 ||
-        (conversationId (conversationId != null && !isUuid(conversationId))) {
+        (conversationId != null && !isUuid(conversationId))) {
       return json({ error: 'بيانات الطلب غير مكتملة أو غير صحيحة' }, 400);
     }
 
