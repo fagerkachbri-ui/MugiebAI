@@ -360,7 +360,7 @@ Deno.serve(async (req: Request) => {
     if (!isUuid(assistantId) || !message || message.length > MAX_MESSAGE_LENGTH ||
         typeof visitorId !== 'string' || visitorId.length < 1 || visitorId.length > 128 ||
         typeof visitorToken !== 'string' || visitorToken.length > 512 ||
-        (conversationId !== undefined && !isUuid(conversationId))) {
+        (conversationId (conversationId != null && !isUuid(conversationId))) {
       return json({ error: 'بيانات الطلب غير مكتملة أو غير صحيحة' }, 400);
     }
 
