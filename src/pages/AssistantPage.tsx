@@ -1,4 +1,3 @@
-
 import { useState, useEffect, useRef } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { supabase } from '@/lib/supabase';
@@ -54,6 +53,7 @@ export default function AssistantPage() {
   const [shareWithAllAssistants, setShareWithAllAssistants] = useState(false);
   const [addingSource, setAddingSource] = useState(false);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -83,13 +83,16 @@ export default function AssistantPage() {
         .eq('user_id', a.user_id)
         .or(`assistant_id.eq.${aid},assistant_id.is.null`)
         .order('created_at', { ascending: false });
+
       setSources(srcs ?? []);
     }
+
     setLoading(false);
   };
 
   const handleSave = async () => {
     if (!assistant) return;
+
     const normalizedColor = primaryColor.trim();
 
     if (!/^#[0-9A-Fa-f]{6}$/.test(normalizedColor)) {
@@ -98,6 +101,7 @@ export default function AssistantPage() {
     }
 
     setSaving(true);
+
     const { error } = await supabase
       .from('assistants')
       .update({
@@ -116,6 +120,7 @@ export default function AssistantPage() {
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     }
+
     setSaving(false);
   };
 
@@ -151,6 +156,7 @@ export default function AssistantPage() {
       if (error.context instanceof Response) {
         try {
           const payload = await error.context.clone().json();
+
           if (typeof payload?.error === 'string') {
             message = payload.error;
           }
@@ -165,6 +171,7 @@ export default function AssistantPage() {
     const payload = data as {
       success?: boolean;
       source?: KnowledgeSource;
+      id?: string;
       error?: string;
     } | null;
 
@@ -258,18 +265,28 @@ export default function AssistantPage() {
       return;
     }
 
+    if (deletingSourceId !== null) return;
+
     const confirmed = window.confirm(
       'هل تريد حذف مصدر المعرفة هذا؟ سيتم حذف مقاطعه من قاعدة المعرفة أيضاً.'
     );
 
     if (!confirmed) return;
 
+    setDeletingSourceId(sid);
+
     try {
-      await invokeKnowledgeIngest({
+      const result = await invokeKnowledgeIngest({
         action: 'delete',
         sourceId: sid,
         assistantId: assistant.id,
       });
+
+      if (result.id !== sid) {
+        throw new Error(
+          'لم يؤكد الخادم حذف مصدر المعرفة. أعد تحميل الصفحة للتحقق.'
+        );
+      }
 
       setSources((current) =>
         current.filter((source) => source.id !== sid)
@@ -282,6 +299,8 @@ export default function AssistantPage() {
           ? error.message
           : 'حدث خطأ أثناء حذف مصدر المعرفة.'
       );
+    } finally {
+      setDeletingSourceId(null);
     }
   };
 
@@ -343,6 +362,21 @@ export default function AssistantPage() {
           if (!title) {
             throw new Error(
               'تعذر استخراج عنوان صالح من اسم الملف'
+            );
+          }
+
+          // Prevent duplicate content for this assistant.
+          const duplicateExists = [...sources, ...addedSources].some(
+            (source) =>
+              source.source_type === 'text' &&
+              (source.assistant_id === assistant.id ||
+                source.assistant_id === null) &&
+              source.content.trim() === content
+          );
+
+          if (duplicateExists) {
+            throw new Error(
+              'هذا المحتوى مضاف مسبقاً إلى مصادر معرفة هذا المساعد.'
             );
           }
 
@@ -452,7 +486,9 @@ export default function AssistantPage() {
             >
               لوحة التحكم
             </Link>
+
             <ChevronRight className="w-4 h-4 text-slate-300 flex-shrink-0" />
+
             <span className="font-medium text-slate-900 truncate">
               {assistant.name}
             </span>
@@ -503,6 +539,7 @@ export default function AssistantPage() {
             <h1 className="font-display text-xl md:text-2xl font-bold text-slate-900 truncate">
               {assistant.name}
             </h1>
+
             <p className="text-slate-500 text-sm">
               إدارة المساعد والإعدادات
             </p>
@@ -539,6 +576,7 @@ export default function AssistantPage() {
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   اسم المساعد
                 </label>
+
                 <input
                   type="text"
                   value={name}
@@ -551,6 +589,7 @@ export default function AssistantPage() {
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   اللون الأساسي
                 </label>
+
                 <div className="flex items-center gap-3">
                   <input
                     type="color"
@@ -558,6 +597,7 @@ export default function AssistantPage() {
                     onChange={(e) => setPrimaryColor(e.target.value)}
                     className="w-12 h-12 rounded-xl border border-slate-200 cursor-pointer"
                   />
+
                   <input
                     type="text"
                     value={primaryColor}
@@ -573,6 +613,7 @@ export default function AssistantPage() {
               <label className="block text-sm font-medium text-slate-700 mb-2">
                 رسالة الترحيب
               </label>
+
               <input
                 type="text"
                 value={welcomeMessage}
@@ -585,12 +626,14 @@ export default function AssistantPage() {
               <label className="block text-sm font-medium text-slate-700 mb-2">
                 تعليمات المساعد
               </label>
+
               <textarea
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
                 rows={4}
                 className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent transition-all resize-none"
               />
+
               <p className="text-xs text-slate-400 mt-1.5">
                 توجيهات تُملى على المساعد حول كيفية الإجابة والتصرف
               </p>
@@ -601,6 +644,7 @@ export default function AssistantPage() {
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   اللغة
                 </label>
+
                 <select
                   value={language}
                   onChange={(e) => {
@@ -619,6 +663,7 @@ export default function AssistantPage() {
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   الاتجاه
                 </label>
+
                 <select
                   value={direction}
                   onChange={(e) =>
@@ -635,6 +680,7 @@ export default function AssistantPage() {
                 <label className="block text-sm font-medium text-slate-700 mb-2">
                   الحالة
                 </label>
+
                 <button
                   onClick={() => setIsActive(!isActive)}
                   className={`w-full px-4 py-3 rounded-xl text-sm font-medium transition-all ${
@@ -659,6 +705,7 @@ export default function AssistantPage() {
                 ) : (
                   <Save className="w-5 h-5" />
                 )}
+
                 {saved
                   ? 'تم الحفظ'
                   : saving
@@ -697,6 +744,7 @@ export default function AssistantPage() {
                   ) : (
                     <Upload className="w-4 h-4" />
                   )}
+
                   {uploadingFiles ? 'جارٍ الرفع...' : 'رفع ملفات'}
                 </button>
 
@@ -712,6 +760,7 @@ export default function AssistantPage() {
 
             <div className="mb-4 p-3 bg-sky-50 border border-sky-100 rounded-xl text-xs text-sky-700 flex items-center gap-2">
               <Upload className="w-4 h-4 flex-shrink-0" />
+
               <span>
                 يدعم ملفات نصية (.txt, .md) حتى ٥٠٠ كيلوبايت لكل ملف
               </span>
@@ -760,6 +809,7 @@ export default function AssistantPage() {
                           <h4 className="font-medium text-slate-900 mb-1">
                             {s.title}
                           </h4>
+
                           {s.assistant_id === null && (
                             <span className="inline-flex mb-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
                               مشترك مع جميع مساعدات الحساب
@@ -779,10 +829,18 @@ export default function AssistantPage() {
                       </div>
 
                       <button
+                        type="button"
                         onClick={() => handleDeleteSource(s.id)}
-                        className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all opacity-0 group-hover:opacity-100 flex-shrink-0"
+                        disabled={deletingSourceId !== null}
+                        aria-label={`حذف مصدر ${s.title}`}
+                        title="حذف مصدر المعرفة"
+                        className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all opacity-100 sm:opacity-0 sm:group-hover:opacity-100 flex-shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        {deletingSourceId === s.id ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-4 h-4" />
+                        )}
                       </button>
                     </div>
                   </div>
@@ -815,10 +873,12 @@ export default function AssistantPage() {
                       onChange={(e) => setShareWithAllAssistants(e.target.checked)}
                       className="mt-1 h-4 w-4 accent-sky-600"
                     />
+
                     <span>
                       <span className="block text-sm font-semibold text-sky-900">
                         مشاركة مع جميع مساعداتي
                       </span>
+
                       <span className="mt-1 block text-xs leading-5 text-sky-700">
                         ستظهر هذه المعلومات لجميع المساعدين التابعين لحسابك فقط، ولن يطلع عليها أصحاب الحسابات الأخرى.
                       </span>
@@ -995,6 +1055,7 @@ export default function AssistantPage() {
                   <span className="w-8 h-8 bg-white border border-slate-200 rounded-lg flex items-center justify-center font-bold text-slate-400 text-sm">
                     {s.step}
                   </span>
+
                   <span className="text-sm text-slate-600">
                     {s.text}
                   </span>
