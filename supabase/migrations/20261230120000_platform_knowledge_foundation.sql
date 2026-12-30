@@ -793,3 +793,38 @@ GRANT EXECUTE ON FUNCTION public.reserve_platform_chat_usage(
 GRANT EXECUTE ON FUNCTION public.complete_platform_chat_usage(
   uuid,
  
+  integer
+) TO service_role;
+
+
+-- ------------------------------------------------------------
+-- 12. Documentation comments.
+-- ------------------------------------------------------------
+
+COMMENT ON TABLE public.platform_knowledge_sources IS
+  'Official Mugieb AI platform knowledge sources. Public visitor search must use published public records only.';
+
+COMMENT ON TABLE public.platform_knowledge_embeddings IS
+  'Vector chunks for official platform knowledge, isolated from customer knowledge.';
+
+COMMENT ON TABLE public.platform_usage_logs IS
+  'Usage records for the official platform assistant, isolated from customer usage quotas and plans.';
+
+COMMENT ON FUNCTION public.match_platform_knowledge(
+  text,
+  extensions.vector,
+  integer,
+  double precision
+) IS
+  'Searches only published public platform knowledge. Internal and draft sources are never returned.';
+
+COMMENT ON FUNCTION public.reserve_platform_chat_usage(
+  uuid,
+  text,
+  uuid
+) IS
+  'Reserves a platform assistant message using the independently configured platform usage limit.';
+
+
+COMMIT;
+
