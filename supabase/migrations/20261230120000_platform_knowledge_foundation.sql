@@ -3,10 +3,16 @@
 -- Platform Knowledge Foundation
 -- Migration: 20261230120000_platform_knowledge_foundation.sql
 --
+-- Creates isolated platform knowledge and usage infrastructure.
+-- Does NOT create or activate the platform assistant.
+--
+-- Platform monthly usage is configured separately from
+-- customer free and paid assistant plans.
+--
 -- IMPORTANT:
--- This migration creates isolated platform knowledge and usage
--- infrastructure. It does NOT create or activate the platform
--- assistant. That will happen after the application code is ready.
+-- No usage settings row is inserted by this migration.
+-- The platform assistant must remain inactive until an
+-- administrator configures its independent monthly limit.
 -- ============================================================
 
 BEGIN;
@@ -16,7 +22,7 @@ BEGIN;
 -- ------------------------------------------------------------
 
 ALTER TABLE public.assistants
-  DROP CONSTRAINT assistants_assistant_type_check;
+  DROP CONSTRAINT IF EXISTS assistants_assistant_type_check;
 
 ALTER TABLE public.assistants
   ADD CONSTRAINT assistants_assistant_type_check
@@ -38,7 +44,6 @@ ALTER TABLE public.assistants
     )
   );
 
--- Only one platform assistant may exist.
 CREATE UNIQUE INDEX assistants_one_platform_assistant_idx
   ON public.assistants (assistant_type)
   WHERE assistant_type = 'platform';
@@ -141,7 +146,37 @@ CREATE INDEX platform_knowledge_embeddings_hnsw_idx
 
 
 -- ------------------------------------------------------------
--- 4. Separate usage records for platform conversations.
+-- 4. Independent platform usage settings.
+--
+-- A single settings row is allowed.
+-- No row is inserted automatically.
+--
+-- The monthly limit must be explicitly configured.
+-- This is NOT the customer's free-plan limit.
+-- ------------------------------------------------------------
+
+CREATE TABLE public.platform_usage_settings (
+  singleton boolean PRIMARY KEY DEFAULT true
+    CHECK (singleton = true),
+
+  monthly_message_limit integer NOT NULL
+    CHECK (monthly_message_limit > 0),
+
+  visitor_message_limit_per_minute integer NOT NULL DEFAULT 10
+    CHECK (visitor_message_limit_per_minute > 0),
+
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+COMMENT ON TABLE public.platform_usage_settings IS
+  'Independent usage configuration for the official platform assistant. Must be configured by an authorized administrator before activation.';
+
+COMMENT ON COLUMN public.platform_usage_settings.monthly_message_limit IS
+  'Monthly platform assistant message limit. Independent from all customer plans.';
+
+
+-- ------------------------------------------------------------
+-- 5. Separate usage records for platform conversations.
 -- ------------------------------------------------------------
 
 CREATE TABLE public.platform_usage_logs (
@@ -149,11 +184,11 @@ CREATE TABLE public.platform_usage_logs (
 
   assistant_id uuid NOT NULL
     REFERENCES public.assistants(id)
-    ON DELETE CASCADE,
+    ON DELETE RESTRICT,
 
   conversation_id uuid
     REFERENCES public.conversations(id)
-    ON DELETE CASCADE,
+    ON DELETE SET NULL,
 
   visitor_id text NOT NULL,
 
@@ -178,7 +213,7 @@ CREATE INDEX platform_usage_visitor_created_idx
 
 
 -- ------------------------------------------------------------
--- 5. Enable RLS and explicitly isolate client access.
+-- 6. Enable RLS and isolate client access.
 -- ------------------------------------------------------------
 
 ALTER TABLE public.platform_knowledge_sources
@@ -187,18 +222,23 @@ ALTER TABLE public.platform_knowledge_sources
 ALTER TABLE public.platform_knowledge_embeddings
   ENABLE ROW LEVEL SECURITY;
 
+ALTER TABLE public.platform_usage_settings
+  ENABLE ROW LEVEL SECURITY;
+
 ALTER TABLE public.platform_usage_logs
   ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL ON TABLE
   public.platform_knowledge_sources,
   public.platform_knowledge_embeddings,
+  public.platform_usage_settings,
   public.platform_usage_logs
 FROM PUBLIC, anon, authenticated;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.platform_knowledge_sources,
   public.platform_knowledge_embeddings,
+  public.platform_usage_settings,
   public.platform_usage_logs
 TO service_role;
 
@@ -208,8 +248,8 @@ TO service_role;
 
 
 -- ------------------------------------------------------------
--- 6. Search only public and published platform knowledge.
--- Internal and draft documents are excluded by construction.
+-- 7. Search only public and published platform knowledge.
+-- Internal and draft documents are excluded.
 -- ------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public.match_platform_knowledge(
@@ -357,9 +397,9 @@ $function$;
 
 
 -- ------------------------------------------------------------
--- 7. Save or update a platform knowledge source and its chunks.
--- This function is restricted to the trusted server role.
--- The actor must also be an administrator.
+-- 8. Save or update a platform knowledge source and chunks.
+-- Restricted to the trusted server role.
+-- The actor must be an administrator.
 -- ------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public.save_platform_knowledge_source(
@@ -527,15 +567,16 @@ $function$;
 
 
 -- ------------------------------------------------------------
--- 8. Reserve platform usage separately from customer usage.
+-- 9. Reserve platform usage using independent settings.
+--
+-- Counts message reservations, not customer plan usage.
+-- Fails closed if no platform usage settings exist.
 -- ------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public.reserve_platform_chat_usage(
   p_assistant_id uuid,
   p_visitor_id text,
-  p_conversation_id uuid DEFAULT NULL,
-  p_monthly_limit integer DEFAULT 10000,
-  p_visitor_limit integer DEFAULT 10
+  p_conversation_id uuid DEFAULT NULL
 )
 RETURNS TABLE (
   allowed boolean,
@@ -550,14 +591,14 @@ DECLARE
   v_month_start timestamptz;
   v_month_count integer;
   v_visitor_count integer;
+  v_monthly_limit integer;
+  v_visitor_limit integer;
   v_log_id uuid;
 BEGIN
   IF p_assistant_id IS NULL
      OR p_visitor_id IS NULL
      OR length(p_visitor_id) < 1
-     OR length(p_visitor_id) > 128
-     OR p_monthly_limit < 1
-     OR p_visitor_limit < 1 THEN
+     OR length(p_visitor_id) > 128 THEN
     RETURN QUERY
       SELECT false, 'بيانات غير صحيحة'::text, NULL::uuid;
     RETURN;
@@ -597,6 +638,22 @@ BEGIN
     RETURN;
   END IF;
 
+  SELECT
+    s.monthly_message_limit,
+    s.visitor_message_limit_per_minute
+  INTO
+    v_monthly_limit,
+    v_visitor_limit
+  FROM public.platform_usage_settings s
+  WHERE s.singleton = true
+  FOR SHARE;
+
+  IF NOT FOUND THEN
+    RETURN QUERY
+      SELECT false, 'لم يتم إعداد حد استخدام مساعد المنصة بعد'::text, NULL::uuid;
+    RETURN;
+  END IF;
+
   v_month_start := date_trunc('month', clock_timestamp());
 
   SELECT count(*)::integer
@@ -605,9 +662,9 @@ BEGIN
   WHERE u.assistant_id = p_assistant_id
     AND u.created_at >= v_month_start;
 
-  IF v_month_count >= p_monthly_limit THEN
+  IF v_month_count >= v_monthly_limit THEN
     RETURN QUERY
-      SELECT false, 'تم الوصول إلى الحد الشهري لمحادثات المنصة'::text, NULL::uuid;
+      SELECT false, 'تم الوصول إلى الحد الشهري لاستخدام مساعد المنصة'::text, NULL::uuid;
     RETURN;
   END IF;
 
@@ -618,7 +675,7 @@ BEGIN
     AND u.visitor_id = p_visitor_id
     AND u.created_at >= clock_timestamp() - interval '1 minute';
 
-  IF v_visitor_count >= p_visitor_limit THEN
+  IF v_visitor_count >= v_visitor_limit THEN
     RETURN QUERY
       SELECT false, 'يرجى الانتظار قليلاً قبل إرسال رسالة أخرى'::text, NULL::uuid;
     RETURN;
@@ -644,7 +701,7 @@ $function$;
 
 
 -- ------------------------------------------------------------
--- 9. Complete platform usage record.
+-- 10. Complete platform usage record.
 -- ------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public.complete_platform_chat_usage(
@@ -673,7 +730,7 @@ $function$;
 
 
 -- ------------------------------------------------------------
--- 10. Restrict execution of privileged functions.
+-- 11. Restrict execution of privileged functions.
 -- ------------------------------------------------------------
 
 REVOKE ALL ON FUNCTION public.match_platform_knowledge(
@@ -699,9 +756,7 @@ REVOKE ALL ON FUNCTION public.save_platform_knowledge_source(
 REVOKE ALL ON FUNCTION public.reserve_platform_chat_usage(
   uuid,
   text,
-  uuid,
-  integer,
-  integer
+  uuid
 ) FROM PUBLIC, anon, authenticated;
 
 REVOKE ALL ON FUNCTION public.complete_platform_chat_usage(
@@ -732,36 +787,9 @@ GRANT EXECUTE ON FUNCTION public.save_platform_knowledge_source(
 GRANT EXECUTE ON FUNCTION public.reserve_platform_chat_usage(
   uuid,
   text,
-  uuid,
-  integer,
-  integer
+  uuid
 ) TO service_role;
 
 GRANT EXECUTE ON FUNCTION public.complete_platform_chat_usage(
   uuid,
-  integer
-) TO service_role;
-
-
--- ------------------------------------------------------------
--- 11. Documentation comments.
--- ------------------------------------------------------------
-
-COMMENT ON TABLE public.platform_knowledge_sources IS
-  'Official Mugieb AI platform knowledge sources. Public visitor search must use published public records only.';
-
-COMMENT ON TABLE public.platform_knowledge_embeddings IS
-  'Vector chunks for official platform knowledge, isolated from customer knowledge.';
-
-COMMENT ON TABLE public.platform_usage_logs IS
-  'Usage records for the official platform assistant, isolated from customer usage quotas.';
-
-COMMENT ON FUNCTION public.match_platform_knowledge(
-  text,
-  extensions.vector,
-  integer,
-  double precision
-) IS
-  'Searches only published public platform knowledge. Internal and draft sources are never returned.';
-
-COMMIT;
+ 
