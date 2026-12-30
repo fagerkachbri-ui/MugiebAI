@@ -1,3 +1,4 @@
+
 -- ============================================================
 -- Mugieb AI
 -- Platform Knowledge Foundation
@@ -181,35 +182,36 @@ COMMENT ON COLUMN public.platform_usage_settings.monthly_message_limit IS
 
 CREATE TABLE public.platform_usage_logs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-
-  assistant_id uuid NOT NULL
-    REFERENCES public.assistants(id)
-    ON DELETE RESTRICT,
-
-  conversation_id uuid
-    REFERENCES public.conversations(id)
-    ON DELETE SET NULL,
-
+  assistant_id uuid NOT NULL REFERENCES public.assistants(id) ON DELETE RESTRICT,
+  conversation_id uuid REFERENCES public.conversations(id) ON DELETE SET NULL,
   visitor_id text NOT NULL,
-
-  tokens_used integer NOT NULL DEFAULT 0
-    CHECK (tokens_used >= 0),
-
+  tokens_used integer NOT NULL DEFAULT 0 CHECK (tokens_used >= 0),
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'completed', 'failed')),
+  reservation_expires_at timestamptz NOT NULL
+    DEFAULT (now() + interval '10 minutes'),
+  completed_at timestamptz,
+  failed_at timestamptz,
+  failure_code text CHECK (
+    failure_code IS NULL OR failure_code IN (
+      'reservation_expired','embedding_failed','knowledge_search_failed',
+      'history_load_failed','user_message_save_failed','provider_failed',
+      'assistant_message_save_failed','unexpected_error'
+    )
+  ),
   created_at timestamptz NOT NULL DEFAULT now(),
-
-  CONSTRAINT platform_usage_visitor_length
-    CHECK (length(visitor_id) BETWEEN 1 AND 128)
+  CONSTRAINT platform_usage_visitor_length CHECK (length(visitor_id) BETWEEN 1 AND 128),
+  CONSTRAINT platform_usage_completed_state CHECK (status <> 'completed' OR completed_at IS NOT NULL),
+  CONSTRAINT platform_usage_failed_state CHECK (status <> 'failed' OR failed_at IS NOT NULL)
 );
 
 CREATE INDEX platform_usage_assistant_created_idx
   ON public.platform_usage_logs (assistant_id, created_at);
-
 CREATE INDEX platform_usage_visitor_created_idx
-  ON public.platform_usage_logs (
-    assistant_id,
-    visitor_id,
-    created_at
-  );
+  ON public.platform_usage_logs (assistant_id, visitor_id, created_at);
+CREATE INDEX platform_usage_active_reservations_idx
+  ON public.platform_usage_logs (assistant_id, reservation_expires_at)
+  WHERE status = 'pending';
 
 
 -- ------------------------------------------------------------
@@ -578,16 +580,13 @@ CREATE OR REPLACE FUNCTION public.reserve_platform_chat_usage(
   p_visitor_id text,
   p_conversation_id uuid DEFAULT NULL
 )
-RETURNS TABLE (
-  allowed boolean,
-  reason text,
-  usage_log_id uuid
-)
+RETURNS TABLE (allowed boolean, reason text, usage_log_id uuid)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO 'pg_catalog', 'public', 'pg_temp'
 AS $function$
 DECLARE
+  v_now timestamptz;
   v_month_start timestamptz;
   v_month_count integer;
   v_visitor_count integer;
@@ -595,103 +594,99 @@ DECLARE
   v_visitor_limit integer;
   v_log_id uuid;
 BEGIN
-  IF p_assistant_id IS NULL
-     OR p_visitor_id IS NULL
-     OR length(p_visitor_id) < 1
-     OR length(p_visitor_id) > 128 THEN
-    RETURN QUERY
-      SELECT false, 'بيانات غير صحيحة'::text, NULL::uuid;
+  IF p_assistant_id IS NULL OR p_visitor_id IS NULL
+     OR length(p_visitor_id) < 1 OR length(p_visitor_id) > 128 THEN
+    RETURN QUERY SELECT false, 'بيانات غير صحيحة'::text, NULL::uuid;
     RETURN;
   END IF;
 
   PERFORM pg_advisory_xact_lock(
     hashtextextended('platform-assistant:' || p_assistant_id::text, 0)
   );
-
   PERFORM pg_advisory_xact_lock(
-    hashtextextended(
-      'platform-visitor:' || p_assistant_id::text || ':' || p_visitor_id,
-      0
-    )
+    hashtextextended('platform-visitor:' || p_assistant_id::text || ':' || p_visitor_id, 0)
   );
 
+  v_now := clock_timestamp();
+
   IF NOT EXISTS (
-    SELECT 1
-    FROM public.assistants a
+    SELECT 1 FROM public.assistants a
     WHERE a.id = p_assistant_id
       AND a.assistant_type = 'platform'
       AND a.is_active = true
   ) THEN
-    RETURN QUERY
-      SELECT false, 'مساعد المنصة غير موجود أو غير مفعّل'::text, NULL::uuid;
+    RETURN QUERY SELECT false, 'مساعد المنصة غير موجود أو غير مفعّل'::text, NULL::uuid;
     RETURN;
   END IF;
 
   IF p_conversation_id IS NOT NULL AND NOT EXISTS (
-    SELECT 1
-    FROM public.conversations c
-    WHERE c.id = p_conversation_id
-      AND c.assistant_id = p_assistant_id
+    SELECT 1 FROM public.conversations c
+    WHERE c.id = p_conversation_id AND c.assistant_id = p_assistant_id
   ) THEN
-    RETURN QUERY
-      SELECT false, 'المحادثة غير مرتبطة بمساعد المنصة'::text, NULL::uuid;
+    RETURN QUERY SELECT false, 'المحادثة غير مرتبطة بمساعد المنصة'::text, NULL::uuid;
     RETURN;
   END IF;
 
-  SELECT
-    s.monthly_message_limit,
-    s.visitor_message_limit_per_minute
-  INTO
-    v_monthly_limit,
-    v_visitor_limit
+  SELECT s.monthly_message_limit, s.visitor_message_limit_per_minute
+  INTO v_monthly_limit, v_visitor_limit
   FROM public.platform_usage_settings s
   WHERE s.singleton = true
   FOR SHARE;
 
   IF NOT FOUND THEN
-    RETURN QUERY
-      SELECT false, 'لم يتم إعداد حد استخدام مساعد المنصة بعد'::text, NULL::uuid;
+    RETURN QUERY SELECT false, 'لم يتم إعداد حد استخدام مساعد المنصة بعد'::text, NULL::uuid;
     RETURN;
   END IF;
 
-  v_month_start := date_trunc('month', clock_timestamp());
+  -- Expire abandoned reservations lazily; no scheduled job is required.
+  UPDATE public.platform_usage_logs AS u
+  SET status = 'failed',
+      failed_at = v_now,
+      failure_code = 'reservation_expired'
+  WHERE u.assistant_id = p_assistant_id
+    AND u.status = 'pending'
+    AND u.reservation_expires_at <= v_now;
 
-  SELECT count(*)::integer
-  INTO v_month_count
+  v_month_start := date_trunc('month', v_now);
+
+  -- Count completed messages and valid in-flight reservations only.
+  SELECT count(*)::integer INTO v_month_count
   FROM public.platform_usage_logs u
   WHERE u.assistant_id = p_assistant_id
-    AND u.created_at >= v_month_start;
+    AND u.created_at >= v_month_start
+    AND (
+      u.status = 'completed'
+      OR (u.status = 'pending' AND u.reservation_expires_at > v_now)
+    );
 
   IF v_month_count >= v_monthly_limit THEN
-    RETURN QUERY
-      SELECT false, 'تم الوصول إلى الحد الشهري لاستخدام مساعد المنصة'::text, NULL::uuid;
+    RETURN QUERY SELECT false, 'تم الوصول إلى الحد الشهري لاستخدام مساعد المنصة'::text, NULL::uuid;
     RETURN;
   END IF;
 
-  SELECT count(*)::integer
-  INTO v_visitor_count
+  -- Failed requests do not consume the per-visitor rate window.
+  SELECT count(*)::integer INTO v_visitor_count
   FROM public.platform_usage_logs u
   WHERE u.assistant_id = p_assistant_id
     AND u.visitor_id = p_visitor_id
-    AND u.created_at >= clock_timestamp() - interval '1 minute';
+    AND u.created_at >= v_now - interval '1 minute'
+    AND (
+      u.status = 'completed'
+      OR (u.status = 'pending' AND u.reservation_expires_at > v_now)
+    );
 
   IF v_visitor_count >= v_visitor_limit THEN
-    RETURN QUERY
-      SELECT false, 'يرجى الانتظار قليلاً قبل إرسال رسالة أخرى'::text, NULL::uuid;
+    RETURN QUERY SELECT false, 'يرجى الانتظار قليلاً قبل إرسال رسالة أخرى'::text, NULL::uuid;
     RETURN;
   END IF;
 
   INSERT INTO public.platform_usage_logs (
-    assistant_id,
-    conversation_id,
-    visitor_id,
-    tokens_used
+    assistant_id, conversation_id, visitor_id, tokens_used,
+    status, reservation_expires_at
   )
   VALUES (
-    p_assistant_id,
-    p_conversation_id,
-    p_visitor_id,
-    0
+    p_assistant_id, p_conversation_id, p_visitor_id, 0,
+    'pending', v_now + interval '10 minutes'
   )
   RETURNING id INTO v_log_id;
 
@@ -714,17 +709,82 @@ SECURITY DEFINER
 SET search_path TO 'pg_catalog', 'public'
 AS $function$
 BEGIN
-  IF p_usage_log_id IS NULL
-     OR p_tokens_used IS NULL
-     OR p_tokens_used < 0 THEN
+  IF p_usage_log_id IS NULL OR p_tokens_used IS NULL OR p_tokens_used < 0 THEN
     RETURN false;
   END IF;
 
-  UPDATE public.platform_usage_logs
-  SET tokens_used = p_tokens_used
-  WHERE id = p_usage_log_id;
+  UPDATE public.platform_usage_logs AS u
+  SET status = 'completed',
+      tokens_used = p_tokens_used,
+      completed_at = clock_timestamp(),
+      failure_code = NULL
+  WHERE u.id = p_usage_log_id
+    AND u.status = 'pending'
+    AND u.reservation_expires_at > clock_timestamp()
+    AND EXISTS (
+      SELECT 1 FROM public.assistants a
+      WHERE a.id = u.assistant_id AND a.assistant_type = 'platform'
+    );
 
   RETURN FOUND;
+END;
+$function$;
+
+
+-- ------------------------------------------------------------
+-- 10A. Fail a platform usage reservation safely.
+-- Failed requests do not consume the monthly platform quota.
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.fail_platform_chat_usage(
+  p_usage_log_id uuid,
+  p_failure_code text DEFAULT 'unexpected_error'
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'public'
+AS $function$
+DECLARE
+  v_failure_code text;
+BEGIN
+  IF p_usage_log_id IS NULL THEN
+    RETURN false;
+  END IF;
+
+  v_failure_code := CASE
+    WHEN p_failure_code IN (
+      'reservation_expired','embedding_failed','knowledge_search_failed',
+      'history_load_failed','user_message_save_failed','provider_failed',
+      'assistant_message_save_failed','unexpected_error'
+    ) THEN p_failure_code
+    ELSE 'unexpected_error'
+  END;
+
+  UPDATE public.platform_usage_logs AS u
+  SET status = 'failed',
+      failed_at = clock_timestamp(),
+      failure_code = v_failure_code
+  WHERE u.id = p_usage_log_id
+    AND u.status = 'pending'
+    AND EXISTS (
+      SELECT 1 FROM public.assistants a
+      WHERE a.id = u.assistant_id AND a.assistant_type = 'platform'
+    );
+
+  IF FOUND THEN
+    RETURN true;
+  END IF;
+
+  -- A retry is safe: an already failed reservation remains failed.
+  RETURN EXISTS (
+    SELECT 1
+    FROM public.platform_usage_logs u
+    JOIN public.assistants a ON a.id = u.assistant_id
+    WHERE u.id = p_usage_log_id
+      AND u.status = 'failed'
+      AND a.assistant_type = 'platform'
+  );
 END;
 $function$;
 
@@ -764,6 +824,11 @@ REVOKE ALL ON FUNCTION public.complete_platform_chat_usage(
   integer
 ) FROM PUBLIC, anon, authenticated;
 
+REVOKE ALL ON FUNCTION public.fail_platform_chat_usage(
+  uuid,
+  text
+) FROM PUBLIC, anon, authenticated;
+
 GRANT EXECUTE ON FUNCTION public.match_platform_knowledge(
   text,
   extensions.vector,
@@ -792,8 +857,12 @@ GRANT EXECUTE ON FUNCTION public.reserve_platform_chat_usage(
 
 GRANT EXECUTE ON FUNCTION public.complete_platform_chat_usage(
   uuid,
- 
   integer
+) TO service_role;
+
+GRANT EXECUTE ON FUNCTION public.fail_platform_chat_usage(
+  uuid,
+  text
 ) TO service_role;
 
 
@@ -825,6 +894,17 @@ COMMENT ON FUNCTION public.reserve_platform_chat_usage(
 ) IS
   'Reserves a platform assistant message using the independently configured platform usage limit.';
 
+COMMENT ON FUNCTION public.complete_platform_chat_usage(
+  uuid,
+  integer
+) IS
+  'Marks an active platform usage reservation as completed.';
+
+COMMENT ON FUNCTION public.fail_platform_chat_usage(
+  uuid,
+  text
+) IS
+  'Marks an active platform usage reservation as failed without consuming monthly platform quota.';
+
 
 COMMIT;
-
