@@ -49,6 +49,36 @@ CREATE UNIQUE INDEX assistants_one_platform_assistant_idx
   ON public.assistants (assistant_type)
   WHERE assistant_type = 'platform';
 
+-- A regular account must never create or convert an assistant into
+-- the reserved platform type. The platform assistant can only be
+-- created/managed by the existing administrator account.
+DROP POLICY IF EXISTS insert_own_assistants ON public.assistants;
+CREATE POLICY insert_own_assistants
+  ON public.assistants
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    (SELECT auth.uid()) = user_id
+    AND (
+      assistant_type <> 'platform'
+      OR (SELECT private.is_admin())
+    )
+  );
+
+DROP POLICY IF EXISTS update_own_assistants ON public.assistants;
+CREATE POLICY update_own_assistants
+  ON public.assistants
+  FOR UPDATE
+  TO authenticated
+  USING ((SELECT auth.uid()) = user_id)
+  WITH CHECK (
+    (SELECT auth.uid()) = user_id
+    AND (
+      assistant_type <> 'platform'
+      OR (SELECT private.is_admin())
+    )
+  );
+
 
 -- ------------------------------------------------------------
 -- 2. Platform knowledge sources.
@@ -65,7 +95,9 @@ CREATE TABLE public.platform_knowledge_sources (
 
   source_path text NOT NULL UNIQUE,
 
-  visibility text NOT NULL DEFAULT 'public'
+  -- Fail closed: newly inserted sources remain internal until an
+  -- administrator explicitly approves public visibility.
+  visibility text NOT NULL DEFAULT 'internal'
     CHECK (visibility IN ('public', 'internal')),
 
   status text NOT NULL DEFAULT 'draft'
@@ -99,6 +131,12 @@ CREATE TABLE public.platform_knowledge_sources (
     CHECK (
       source_path LIKE 'docs/knowledge/%'
       AND source_path !~ '(^|/)\.\.(/|$)'
+    ),
+
+  CONSTRAINT platform_knowledge_published_timestamp_valid
+    CHECK (
+      (status = 'published' AND published_at IS NOT NULL)
+      OR (status <> 'published' AND published_at IS NULL)
     )
 );
 
@@ -653,9 +691,11 @@ BEGIN
   SELECT count(*)::integer INTO v_month_count
   FROM public.platform_usage_logs u
   WHERE u.assistant_id = p_assistant_id
-    AND u.created_at >= v_month_start
     AND (
-      u.status = 'completed'
+      -- A completed message belongs to the month in which it completed.
+      (u.status = 'completed' AND u.completed_at >= v_month_start)
+      -- Count every still-active reservation, including one created
+      -- shortly before the month boundary, until it completes or expires.
       OR (u.status = 'pending' AND u.reservation_expires_at > v_now)
     );
 
