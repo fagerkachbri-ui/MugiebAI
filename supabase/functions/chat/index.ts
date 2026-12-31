@@ -382,7 +382,34 @@ ${matches.length > 0
 `.trim();
 }
 
+async function failPlatformUsageReservation(
+  usageLogId: string,
+  failureCode:
+    | 'embedding_failed'
+    | 'knowledge_search_failed'
+    | 'history_load_failed'
+    | 'user_message_save_failed'
+    | 'provider_failed'
+    | 'assistant_message_save_failed'
+    | 'unexpected_error',
+): Promise<void> {
+  const { data, error } = await supabase.rpc('fail_platform_chat_usage', {
+    p_usage_log_id: usageLogId,
+    p_failure_code: failureCode,
+  });
+
+  if (error || data !== true) {
+    console.error(
+      'Platform usage failure recording did not confirm success:',
+      error?.message ?? 'RPC returned false',
+      failureCode,
+    );
+  }
+}
+
 Deno.serve(async (req: Request) => {
+  let platformUsageLogId: string | null = null;
+
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
   if (req.method !== 'POST') return json({ error: 'طريقة الطلب غير مدعومة' }, 405);
 
@@ -511,8 +538,24 @@ Deno.serve(async (req: Request) => {
       return json({ error: reservation?.reason || 'تم بلوغ حد الاستخدام' }, 429);
     }
     const usageLogId = reservation.usage_log_id as string | null;
+    if (isPlatformAssistant) {
+      if (!isUuid(usageLogId)) {
+        console.error('Platform reservation returned an invalid usage log ID');
+        return json({ error: 'تعذر تسجيل استخدام مساعد المنصة. حاول لاحقاً.' }, 500);
+      }
+      platformUsageLogId = usageLogId;
+    }
 
-    const queryEmbedding = await createQueryEmbedding(message);
+    let queryEmbedding: number[] | null;
+    try {
+      queryEmbedding = await createQueryEmbedding(message);
+    } catch (embeddingError) {
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'embedding_failed');
+        platformUsageLogId = null;
+      }
+      throw embeddingError;
+    }
     let matchesData: unknown = null;
     let matchError: { message: string } | null = null;
 
@@ -543,6 +586,10 @@ Deno.serve(async (req: Request) => {
 
     if (matchError) {
       console.error('Hybrid knowledge search failed:', matchError.message);
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'knowledge_search_failed');
+        platformUsageLogId = null;
+      }
       return json({ error: 'تعذر البحث في قاعدة المعرفة. حاول لاحقاً.' }, 500);
     }
     const matches = (matchesData ?? []) as KnowledgeMatch[];
@@ -557,6 +604,10 @@ Deno.serve(async (req: Request) => {
 
     if (historyError) {
       console.error('History load failed:', historyError.message);
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'history_load_failed');
+        platformUsageLogId = null;
+      }
       return json({ error: 'تعذر تحميل سجل المحادثة' }, 500);
     }
 
@@ -566,6 +617,10 @@ Deno.serve(async (req: Request) => {
 
     if (userMessageError) {
       console.error('User message save failed:', userMessageError.message);
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'user_message_save_failed');
+        platformUsageLogId = null;
+      }
       return json({ error: 'تعذر حفظ الرسالة' }, 500);
     }
 
@@ -580,9 +635,18 @@ Deno.serve(async (req: Request) => {
     const systemPrompt = isPlatformAssistant
       ? buildPlatformSystemPrompt(assistant.language, matches)
       : buildSystemPrompt(assistant, matches);
-    const result = aiProvider === 'gemini'
-      ? await callGemini(systemPrompt, messages)
-      : await callOpenAI(systemPrompt, messages);
+    let result: { reply: string; tokens: number };
+    try {
+      result = aiProvider === 'gemini'
+        ? await callGemini(systemPrompt, messages)
+        : await callOpenAI(systemPrompt, messages);
+    } catch (providerError) {
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'provider_failed');
+        platformUsageLogId = null;
+      }
+      throw providerError;
+    }
     reply = result.reply;
     tokensUsed = result.tokens;
 
@@ -592,6 +656,10 @@ Deno.serve(async (req: Request) => {
 
     if (assistantMessageError) {
       console.error('Assistant reply save failed:', assistantMessageError.message);
+      if (platformUsageLogId) {
+        await failPlatformUsageReservation(platformUsageLogId, 'assistant_message_save_failed');
+        platformUsageLogId = null;
+      }
       return json({ error: 'تم توليد الرد لكن تعذر حفظه. يرجى إعادة المحاولة.' }, 500);
     }
 
@@ -607,19 +675,33 @@ Deno.serve(async (req: Request) => {
     }
 
     if (usageLogId) {
-      const usageUpdate = isPlatformAssistant
-        ? await supabase.rpc('complete_platform_chat_usage', {
-            p_usage_log_id: usageLogId,
-            p_tokens_used: tokensUsed,
-          })
-        : await supabase.rpc('complete_chat_usage', {
-            p_usage_log_id: usageLogId,
-            p_tokens_used: tokensUsed,
-          });
-      const usageUpdateError = usageUpdate.error;
+      if (isPlatformAssistant) {
+        const usageUpdate = await supabase.rpc('complete_platform_chat_usage', {
+          p_usage_log_id: usageLogId,
+          p_tokens_used: tokensUsed,
+        });
 
-      if (usageUpdateError) {
-        console.error('Usage token update failed:', usageUpdateError.message);
+        if (usageUpdate.error || usageUpdate.data !== true) {
+          console.error(
+            'Platform usage completion failed:',
+            usageUpdate.error?.message ?? 'RPC returned false',
+          );
+          if (platformUsageLogId) {
+            await failPlatformUsageReservation(platformUsageLogId, 'unexpected_error');
+            platformUsageLogId = null;
+          }
+        } else {
+          platformUsageLogId = null;
+        }
+      } else {
+        const usageUpdate = await supabase.rpc('complete_chat_usage', {
+          p_usage_log_id: usageLogId,
+          p_tokens_used: tokensUsed,
+        });
+
+        if (usageUpdate.error) {
+          console.error('Customer usage token update failed:', usageUpdate.error.message);
+        }
       }
     }
 
@@ -631,6 +713,10 @@ Deno.serve(async (req: Request) => {
     });
   } catch (error) {
     console.error('Chat function error:', error);
+    if (platformUsageLogId) {
+      await failPlatformUsageReservation(platformUsageLogId, 'unexpected_error');
+      platformUsageLogId = null;
+    }
     return json({
       error: error instanceof Error
         ? error.message
