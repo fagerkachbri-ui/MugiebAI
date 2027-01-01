@@ -36,6 +36,7 @@ interface ChatRequest {
   visitor_token?: string;
   conversation_id?: string | null;
   visitor_name?: string;
+  preview?: boolean;
 }
 
 interface KnowledgeMatch {
@@ -430,6 +431,28 @@ Deno.serve(async (req: Request) => {
     const visitorName = typeof body?.visitor_name === 'string'
       ? body.visitor_name.trim().slice(0, 100)
       : null;
+    const isPreviewRequest = body?.preview === true;
+
+    // Preview requests require a real authenticated Supabase user token.
+    // The service-role client verifies the token with Supabase Auth; the
+    // anon key or a visitor-session token is not accepted as owner identity.
+    let previewUserId: string | null = null;
+    if (isPreviewRequest) {
+      const authorization = req.headers.get('Authorization') ?? '';
+      const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+      const accessToken = bearerMatch?.[1]?.trim();
+      if (!accessToken) {
+        return json({ error: 'يجب تسجيل الدخول لمعاينة هذا المساعد.' }, 401);
+      }
+
+      const { data: authData, error: authError } = await supabase.auth.getUser(accessToken);
+      if (authError || !authData.user) {
+        return json({ error: 'انتهت جلسة تسجيل الدخول. سجّل الدخول مجدداً.' }, 401);
+      }
+      previewUserId = authData.user.id;
+    } else if (body?.preview !== undefined && body.preview !== false) {
+      return json({ error: 'قيمة وضع المعاينة غير صحيحة.' }, 400);
+    }
 
     // Accept a missing or null conversation_id for a new conversation.
     // If a value is supplied, it must be a valid UUID.
@@ -446,13 +469,24 @@ Deno.serve(async (req: Request) => {
 
     const { data: assistant, error: assistantError } = await supabase
       .from('assistants')
-      .select('id, user_id, assistant_type, instructions, language, is_active')
+      .select('id, user_id, assistant_type, instructions, language, is_active, is_public')
       .eq('id', assistantId)
       .maybeSingle();
 
     if (assistantError || !assistant) return json({ error: 'المساعد غير موجود' }, 404);
     if (!assistant.is_active) return json({ error: 'هذا المساعد غير مفعّل حاليًا' }, 403);
     const isPlatformAssistant = assistant.assistant_type === 'platform';
+
+    // Public visitors may use only the official platform assistant or a
+    // customer assistant explicitly published by its owner. Owner preview
+    // is a separate authenticated path and never grants public access.
+    if (isPreviewRequest) {
+      if (!previewUserId || assistant.user_id !== previewUserId) {
+        return json({ error: 'لا تملك صلاحية معاينة هذا المساعد.' }, 403);
+      }
+    } else if (!isPlatformAssistant && assistant.is_public !== true) {
+      return json({ error: 'هذا المساعد غير متاح للاستخدام العام.' }, 403);
+    }
 
     if (aiProvider === 'gemini' && !geminiApiKey) {
       return json({ error: 'مزود Gemini غير مهيأ. أضف GEMINI_API_KEY إلى أسرار Supabase.' }, 503);
