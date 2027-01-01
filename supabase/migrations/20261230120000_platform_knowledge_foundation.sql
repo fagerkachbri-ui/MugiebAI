@@ -947,4 +947,67 @@ COMMENT ON FUNCTION public.fail_platform_chat_usage(
   'Marks an active platform usage reservation as failed without consuming monthly platform quota.';
 
 
+-- ------------------------------------------------------------
+-- 13. Public assistant availability and safe widget configuration.
+--
+-- Assistants remain private by default. Visitors may use:
+-- - the official platform assistant; or
+-- - a customer assistant explicitly marked is_public = true.
+--
+-- Owners may load the same safe widget configuration in preview.
+-- No private instructions, owner IDs, or internal fields are returned.
+-- ------------------------------------------------------------
+
+ALTER TABLE public.assistants
+  ADD COLUMN IF NOT EXISTS is_public boolean NOT NULL DEFAULT false;
+
+COMMENT ON COLUMN public.assistants.is_public IS
+  'Allows unauthenticated visitors to use this active customer assistant. Defaults to private; the platform assistant is public by type.';
+
+CREATE OR REPLACE FUNCTION public.get_assistant_widget_config(
+  p_assistant_id uuid
+)
+RETURNS TABLE (
+  id uuid,
+  name text,
+  welcome_message text,
+  primary_color text,
+  direction text
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+  SELECT
+    a.id,
+    a.name,
+    a.welcome_message,
+    a.primary_color,
+    a.direction
+  FROM public.assistants AS a
+  WHERE a.id = p_assistant_id
+    AND a.is_active IS TRUE
+    AND (
+      a.assistant_type = 'platform'
+      OR a.is_public IS TRUE
+      OR (
+        auth.uid() IS NOT NULL
+        AND auth.uid() = a.user_id
+      )
+    )
+  LIMIT 1;
+$function$;
+
+-- This is an intentionally public, read-only projection endpoint.
+-- It returns only the five display fields declared above.
+REVOKE ALL ON FUNCTION public.get_assistant_widget_config(uuid)
+  FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.get_assistant_widget_config(uuid)
+  TO anon, authenticated, service_role;
+
+COMMENT ON FUNCTION public.get_assistant_widget_config(uuid) IS
+  'Returns only safe widget display fields for an active platform assistant, a customer assistant explicitly published for public use, or its authenticated owner preview.';
+
 COMMIT;
