@@ -1,12 +1,20 @@
 
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { supabase } from '@/lib/supabase';
-import type { Assistant } from '@/lib/types';
 import { Bot, Send, X, MessageCircle } from 'lucide-react';
 
 interface ChatWidgetProps {
   assistantId: string;
   embedded?: boolean;
+  preview?: boolean;
+}
+
+interface WidgetAssistantConfig {
+  id: string;
+  name: string;
+  welcome_message: string | null;
+  primary_color: string | null;
+  direction: string | null;
 }
 
 interface WidgetMessage {
@@ -36,23 +44,36 @@ function getSafeColor(value: unknown): string {
 
 export default function ChatWidget({
   assistantId,
-  embedded = false
+  embedded = false,
+  preview = false
 }: ChatWidgetProps) {
-  const [assistant, setAssistant] = useState<Assistant | null>(null);
+  const [assistant, setAssistant] =
+    useState<WidgetAssistantConfig | null>(null);
+
+  const [assistantError, setAssistantError] =
+    useState<string | null>(null);
+
   const [open, setOpen] = useState(embedded);
   const [messages, setMessages] = useState<WidgetMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
-  const [conversationId, setConversationId] = useState<string | null>(null);
-  const [visitorSession, setVisitorSession] = useState<VisitorSession | null>(null);
+  const [conversationId, setConversationId] =
+    useState<string | null>(null);
+
+  const [visitorSession, setVisitorSession] =
+    useState<VisitorSession | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // --------------------------------------------------
+  // 1. Create or restore signed visitor session.
+  // --------------------------------------------------
+
   useEffect(() => {
     let cancelled = false;
 
-    const createSession = async () => {
+    const createSession = async (): Promise<VisitorSession> => {
       const response = await fetch(
         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chat`,
         {
@@ -60,16 +81,25 @@ export default function ChatWidget({
           headers: {
             'Content-Type': 'application/json',
             apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`,
+            Authorization:
+              `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`,
           },
-          body: JSON.stringify({ action: 'create_visitor_session' }),
+          body: JSON.stringify({
+            action: 'create_visitor_session'
+          }),
         },
       );
 
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
 
-      if (!response.ok || !data?.visitor_id || !data?.visitor_token) {
-        throw new Error(data?.error || 'تعذر بدء جلسة الزائر');
+      if (
+        !response.ok ||
+        typeof data?.visitor_id !== 'string' ||
+        typeof data?.visitor_token !== 'string'
+      ) {
+        throw new Error(
+          data?.error || 'تعذر بدء جلسة الزائر'
+        );
       }
 
       const session: VisitorSession = {
@@ -78,13 +108,23 @@ export default function ChatWidget({
         expires_at: data.expires_at,
       };
 
-      localStorage.setItem('majib_visitor_session', JSON.stringify(session));
+      try {
+        localStorage.setItem(
+          'majib_visitor_session',
+          JSON.stringify(session)
+        );
+      } catch {
+        // The session remains available in component state.
+      }
+
       return session;
     };
 
-    const initialize = async () => {
+    const initializeSession = async () => {
       try {
-        const stored = localStorage.getItem('majib_visitor_session');
+        const stored = localStorage.getItem(
+          'majib_visitor_session'
+        );
 
         if (stored) {
           const parsed = JSON.parse(stored) as VisitorSession;
@@ -92,9 +132,14 @@ export default function ChatWidget({
           if (
             parsed.visitor_id &&
             parsed.visitor_token &&
-            (!parsed.expires_at || parsed.expires_at > Date.now())
+            (
+              !parsed.expires_at ||
+              parsed.expires_at > Date.now() + 60000
+            )
           ) {
-            if (!cancelled) setVisitorSession(parsed);
+            if (!cancelled) {
+              setVisitorSession(parsed);
+            }
             return;
           }
 
@@ -107,49 +152,106 @@ export default function ChatWidget({
           setVisitorSession(created);
         }
       } catch (error) {
-        console.error('Visitor session initialization failed:', error);
+        console.error(
+          'Visitor session initialization failed:',
+          error
+        );
       }
     };
 
-    initialize();
+    initializeSession();
 
     return () => {
       cancelled = true;
     };
   }, []);
 
+  // --------------------------------------------------
+  // 2. Load safe assistant display configuration.
+  //    Public mode uses anon access.
+  //    Preview mode uses the authenticated Supabase session.
+  // --------------------------------------------------
+
   useEffect(() => {
     let cancelled = false;
 
-    supabase
-      .from('assistants')
-      .select('*')
-      .eq('id', assistantId)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (cancelled || !data) return;
+    const loadAssistant = async () => {
+      try {
+        setAssistantError(null);
+        setAssistant(null);
 
-        setAssistant(data);
+        const { data, error } = await supabase.rpc(
+          'get_assistant_widget_config',
+          {
+            p_assistant_id: assistantId
+          }
+        );
+
+        if (error) {
+          throw new Error(error.message);
+        }
+
+        const config = Array.isArray(data)
+          ? data[0]
+          : data;
+
+        if (!config) {
+          throw new Error(
+            preview
+              ? 'تعذر تحميل المعاينة. تحقق من تسجيل الدخول وملكية المساعد.'
+              : 'هذا المساعد غير متاح للاستخدام العام.'
+          );
+        }
+
+        if (cancelled) return;
+
+        const safeConfig =
+          config as WidgetAssistantConfig;
+
+        setAssistant(safeConfig);
 
         setMessages([
           {
             id: 'welcome',
             role: 'assistant',
-            content: data.welcome_message
+            content:
+              safeConfig.welcome_message ||
+              'مرحبًا! كيف يمكنني مساعدتك؟'
           }
         ]);
-      });
+      } catch (error) {
+        console.error(
+          'Assistant configuration loading failed:',
+          error
+        );
+
+        if (!cancelled) {
+          setAssistantError(
+            error instanceof Error
+              ? error.message
+              : 'تعذر تحميل إعدادات المساعد.'
+          );
+        }
+      }
+    };
+
+    loadAssistant();
 
     return () => {
       cancelled = true;
     };
-  }, [assistantId]);
+  }, [assistantId, preview]);
+
+  // --------------------------------------------------
+  // 3. Keep the latest message visible.
+  // --------------------------------------------------
 
   useEffect(() => {
     if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      scrollRef.current.scrollTop =
+        scrollRef.current.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, loading]);
 
   useEffect(() => {
     if (open && inputRef.current) {
@@ -157,10 +259,27 @@ export default function ChatWidget({
     }
   }, [open]);
 
+  // --------------------------------------------------
+  // 4. Send message.
+  //    Preview requires the real owner access token.
+  //    Public mode never sends preview=true.
+  // --------------------------------------------------
+
   const sendMessage = useCallback(async () => {
     const msgText = input.trim();
 
-    if (!msgText || loading || !visitorSession) return;
+    if (
+      !msgText ||
+      loading ||
+      !visitorSession ||
+      !assistant ||
+      assistantError
+    ) {
+      return;
+    }
+
+    setLoading(true);
+    setInput('');
 
     const userMsg: WidgetMessage = {
       id: `u_${Date.now()}`,
@@ -169,33 +288,68 @@ export default function ChatWidget({
     };
 
     setMessages(prev => [...prev, userMsg]);
-    setInput('');
-    setLoading(true);
 
     try {
-      const apiUrl =
-        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chat`;
+      let authorizationToken =
+        import.meta.env.VITE_SUPABASE_ANON_KEY;
 
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${import.meta.env.VITE_SUPABASE_ANON_KEY}`
-        },
-        body: JSON.stringify({
-          assistant_id: assistantId,
-          message: msgText,
-          visitor_id: visitorSession.visitor_id,
-          visitor_token: visitorSession.visitor_token,
-          conversation_id: conversationId
-        })
-      });
+      if (preview) {
+        const {
+          data: sessionData,
+          error: sessionError
+        } = await supabase.auth.getSession();
 
-      const data = await response.json();
+        if (sessionError) {
+          throw new Error(
+            'تعذر التحقق من جلسة تسجيل الدخول.'
+          );
+        }
+
+        const accessToken =
+          sessionData.session?.access_token;
+
+        if (!accessToken) {
+          throw new Error(
+            'يجب تسجيل الدخول لمعاينة هذا المساعد.'
+          );
+        }
+
+        authorizationToken = accessToken;
+      }
+
+      const requestBody: Record<string, unknown> = {
+        assistant_id: assistantId,
+        message: msgText,
+        visitor_id: visitorSession.visitor_id,
+        visitor_token: visitorSession.visitor_token,
+        conversation_id: conversationId
+      };
+
+      if (preview) {
+        requestBody.preview = true;
+      }
+
+      const response = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/chat`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${authorizationToken}`
+          },
+          body: JSON.stringify(requestBody)
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
 
       if (!response.ok || data.error) {
-        throw new Error(data.error || 'فشل الاتصال بالخادم');
+        throw new Error(
+          typeof data.error === 'string'
+            ? data.error
+            : 'فشل الاتصال بالخادم'
+        );
       }
 
       if (data.conversation_id) {
@@ -210,7 +364,6 @@ export default function ChatWidget({
           content: String(data.reply || '')
         }
       ]);
-
     } catch (error) {
       console.error('Chat request failed:', error);
 
@@ -219,10 +372,12 @@ export default function ChatWidget({
         {
           id: `e_${Date.now()}`,
           role: 'assistant',
-          content: 'عذرًا، حدث خطأ. يرجى المحاولة مرة أخرى.'
+          content:
+            error instanceof Error
+              ? error.message
+              : 'عذرًا، حدث خطأ. يرجى المحاولة مرة أخرى.'
         }
       ]);
-
     } finally {
       setLoading(false);
     }
@@ -231,11 +386,27 @@ export default function ChatWidget({
     loading,
     assistantId,
     visitorSession,
-    conversationId
+    conversationId,
+    assistant,
+    assistantError,
+    preview
   ]);
 
-  const dir = assistant?.direction ?? 'rtl';
-  const primaryColor = getSafeColor(assistant?.primary_color);
+  const dir =
+    assistant?.direction === 'ltr' ? 'ltr' : 'rtl';
+
+  const primaryColor =
+    getSafeColor(assistant?.primary_color);
+
+  const inputDisabled =
+    loading ||
+    !visitorSession ||
+    !assistant ||
+    Boolean(assistantError);
+
+  // --------------------------------------------------
+  // 5. Embedded widget.
+  // --------------------------------------------------
 
   if (embedded) {
     return (
@@ -256,7 +427,9 @@ export default function ChatWidget({
             <h3 className="font-medium">
               {assistant?.name ?? 'مَجيب'}
             </h3>
-            <p className="text-xs opacity-80">مساعد ذكي</p>
+            <p className="text-xs opacity-80">
+              {preview ? 'معاينة المساعد' : 'مساعد ذكي'}
+            </p>
           </div>
         </div>
 
@@ -264,6 +437,15 @@ export default function ChatWidget({
           ref={scrollRef}
           className="flex-1 overflow-y-auto p-5 space-y-3 bg-slate-50/50"
         >
+          {assistantError && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-red-50 text-red-700 text-sm"
+            >
+              {assistantError}
+            </div>
+          )}
+
           {messages.map(m => (
             <div
               key={m.id}
@@ -312,7 +494,7 @@ export default function ChatWidget({
                 if (e.key === 'Enter') sendMessage();
               }}
               placeholder="اكتب رسالتك..."
-              disabled={loading || !visitorSession}
+              disabled={inputDisabled}
               className="flex-1 px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent transition-all"
               style={{
                 textAlign: dir === 'rtl' ? 'right' : 'left'
@@ -321,14 +503,17 @@ export default function ChatWidget({
 
             <button
               onClick={sendMessage}
-              disabled={loading || !input.trim() || !visitorSession}
+              disabled={
+                inputDisabled || !input.trim()
+              }
               className="w-10 h-10 rounded-xl flex items-center justify-center text-white transition-all disabled:opacity-50 flex-shrink-0"
               style={{ backgroundColor: primaryColor }}
             >
               <Send
                 className="w-4 h-4"
                 style={{
-                  transform: dir === 'rtl' ? 'scaleX(-1)' : ''
+                  transform:
+                    dir === 'rtl' ? 'scaleX(-1)' : ''
                 }}
               />
             </button>
@@ -337,6 +522,10 @@ export default function ChatWidget({
       </div>
     );
   }
+
+  // --------------------------------------------------
+  // 6. Floating widget.
+  // --------------------------------------------------
 
   return (
     <div
@@ -385,6 +574,15 @@ export default function ChatWidget({
             ref={scrollRef}
             className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-slate-50/50"
           >
+            {assistantError && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-red-50 text-red-700 text-sm"
+              >
+                {assistantError}
+              </div>
+            )}
+
             {messages.map(m => (
               <div
                 key={m.id}
@@ -433,7 +631,7 @@ export default function ChatWidget({
                   if (e.key === 'Enter') sendMessage();
                 }}
                 placeholder="اكتب رسالتك..."
-                disabled={loading || !visitorSession}
+                disabled={inputDisabled}
                 className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent transition-all"
                 style={{
                   textAlign: dir === 'rtl' ? 'right' : 'left'
@@ -442,14 +640,17 @@ export default function ChatWidget({
 
               <button
                 onClick={sendMessage}
-                disabled={loading || !input.trim() || !visitorSession}
+                disabled={
+                  inputDisabled || !input.trim()
+                }
                 className="w-9 h-9 rounded-lg flex items-center justify-center text-white transition-all disabled:opacity-50 flex-shrink-0"
                 style={{ backgroundColor: primaryColor }}
               >
                 <Send
                   className="w-4 h-4"
                   style={{
-                    transform: dir === 'rtl' ? 'scaleX(-1)' : ''
+                    transform:
+                      dir === 'rtl' ? 'scaleX(-1)' : ''
                   }}
                 />
               </button>
