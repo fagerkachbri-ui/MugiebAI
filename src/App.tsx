@@ -1,3 +1,4 @@
+
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from '@/lib/auth';
 import LandingPage from '@/pages/LandingPage';
@@ -68,7 +69,14 @@ function AppRoutes() {
           </GuestRoute>
         }
       />
-      <Route path="/demo/:assistantId" element={<WidgetDemoPage />} />
+      <Route
+        path="/demo/:assistantId"
+        element={
+          <ProtectedRoute>
+            <WidgetDemoPage />
+          </ProtectedRoute>
+        }
+      />
       <Route
         path="/dashboard"
         element={
