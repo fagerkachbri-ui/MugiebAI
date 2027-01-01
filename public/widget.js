@@ -536,31 +536,48 @@
 
   async function init() {
     try {
+      if (!anonKey) {
+        throw new Error('Widget configuration is missing its public API key.');
+      }
+
+      // Use the safe RPC projection instead of reading the assistants table.
+      // The server returns only display fields and enforces public/platform access.
       var response = await fetch(
-        supabaseUrl +
-        '/rest/v1/assistants?id=eq.' +
-        encodeURIComponent(assistantId) +
-        '&select=id,name,welcome_message,primary_color,direction,is_active',
+        supabaseUrl + '/rest/v1/rpc/get_assistant_widget_config',
         {
+          method: 'POST',
           headers: {
+            'Content-Type': 'application/json',
             'apikey': anonKey,
             'Authorization': 'Bearer ' + anonKey
-          }
+          },
+          body: JSON.stringify({
+            p_assistant_id: assistantId
+          })
         }
       );
 
-      if (response.ok) {
-        var data = await response.json();
+      var data = await response.json().catch(function () {
+        return null;
+      });
 
-        if (data && data.length > 0 && data[0].is_active) {
-          assistant = data[0];
+      if (!response.ok) {
+        var errorMessage = data && typeof data.message === 'string'
+          ? data.message
+          : 'تعذر تحميل إعدادات المساعد.';
+        throw new Error(errorMessage);
+      }
 
-          messages.push({
-            role: 'assistant',
-            content: assistant.welcome_message ||
-              'مرحبًا! كيف يمكنني مساعدتك؟'
-          });
-        }
+      if (data && Array.isArray(data) && data.length > 0) {
+        assistant = data[0];
+
+        messages.push({
+          role: 'assistant',
+          content: assistant.welcome_message ||
+            'مرحبًا! كيف يمكنني مساعدتك؟'
+        });
+      } else {
+        throw new Error('هذا المساعد غير متاح للاستخدام العام أو غير مفعّل.');
       }
 
     } catch (e) {
