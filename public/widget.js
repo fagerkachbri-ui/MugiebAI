@@ -16,9 +16,11 @@
     return;
   }
 
-  var scriptSrc = scriptTag.src;
-  var origin = scriptSrc.replace(/\/widget\.js(\?.*)?$/, '');
-  var supabaseUrl = origin;
+  // Supabase is on a different host than widget.js (Netlify).
+  var supabaseUrl = (
+    scriptTag.getAttribute('data-supabase-url') ||
+    'https://usaxvuydgngldsnewmbo.supabase.co'
+  ).replace(/\/+$/, '');
 
   var anonKey = scriptTag.getAttribute('data-anon-key') || '';
 
